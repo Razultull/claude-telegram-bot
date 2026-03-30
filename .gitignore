@@ -1,0 +1,11 @@
+.env
+*.log
+__pycache__/
+*.pyc
+*.pyo
+.telegram_bot_sessions.json
+telegram_downloads/
+*.egg-info/
+dist/
+build/
+.venv/

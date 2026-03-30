@@ -1,0 +1,211 @@
+"""MessageState — tracks the lifecycle of a single response with visual display."""
+
+import html
+import json
+import time
+
+from .config import EDIT_INTERVAL, MAX_DISPLAY_LEN, COMMAND_TRUNCATE_LEN
+from .formatting import convert_markdown_to_html
+
+
+class MessageState:
+    """Tracks the lifecycle of a single response with visual display."""
+
+    THINKING = "THINKING"
+    STREAMING = "STREAMING"
+    TOOL_USE = "TOOL_USE"
+    DONE = "DONE"
+    ERROR = "ERROR"
+
+    def __init__(self, chat_id: int, message_id: int):
+        self.chat_id = chat_id
+        self.message_id = message_id
+        self.state = None
+
+        # Thinking
+        self.thinking_start = None
+        self.thinking_elapsed = None
+
+        # Tools
+        self.tool_events: list[dict] = []
+        self._current_tool_input = ""
+
+        # Text
+        self.text_buffer = ""
+
+        # Result
+        self.session_id = None
+        self.cost_usd = None
+
+        # Edit throttle
+        self.last_edit_time = 0
+        self.last_edit_text = ""
+
+    def _tool_input_summary(self, name: str, input_json) -> str:
+        """Human-readable summary of tool input."""
+        if not input_json:
+            return ""
+        if isinstance(input_json, str):
+            try:
+                input_json = json.loads(input_json)
+            except (json.JSONDecodeError, TypeError):
+                return ""
+
+        if name == "Bash":
+            cmd = input_json.get("command", "")
+            if len(cmd) > COMMAND_TRUNCATE_LEN:
+                cmd = cmd[:COMMAND_TRUNCATE_LEN - 3] + "..."
+            return f"$ {cmd}" if cmd else ""
+        elif name == "Read":
+            fp = input_json.get("file_path", "")
+            offset = input_json.get("offset")
+            limit = input_json.get("limit")
+            s = fp
+            if offset and limit:
+                s += f" ({offset}-{offset + limit})"
+            return s
+        elif name in ("Edit", "Write"):
+            return input_json.get("file_path", "")
+        elif name == "Grep":
+            pattern = input_json.get("pattern", "")
+            path = input_json.get("path", "")
+            return f"/{pattern}/ in {path}" if path else f"/{pattern}/"
+        elif name == "Glob":
+            return input_json.get("pattern", "")
+        elif name in ("WebSearch", "WebFetch"):
+            return input_json.get("query", input_json.get("url", ""))
+        else:
+            for v in input_json.values():
+                if isinstance(v, str) and v:
+                    return v[:COMMAND_TRUNCATE_LEN]
+            return ""
+
+    def _format_tool_lane(self, tool: dict) -> str:
+        """Format a single tool event for display."""
+        name = tool["name"]
+        status = tool.get("status", "running")
+        input_json = tool.get("input_json", {})
+        summary = self._tool_input_summary(name, input_json)
+
+        if status == "running":
+            icon = "\u23f3"
+            lines = [f"{icon} {name}"]
+            if summary:
+                lines.append(f"   {summary}")
+            lines.append("   Running...")
+        elif status == "done":
+            icon = "\u2705"
+            duration = tool.get("duration", 0)
+            output_lines = tool.get("output_lines", 0)
+            lines = [f"{icon} {name}"]
+            if summary:
+                lines.append(f"   {summary}")
+            detail = f"   Done ({duration:.1f}s)"
+            if output_lines:
+                detail += f" \u00b7 {output_lines} lines"
+            lines.append(detail)
+        elif status == "error":
+            icon = "\u274c"
+            lines = [f"{icon} {name}"]
+            if summary:
+                lines.append(f"   {summary}")
+            lines.append("   Error")
+        else:
+            lines = [f"  {name}"]
+
+        return "\n".join(lines)
+
+    def build_display_text(self) -> str:
+        """Compose the visual message from current state."""
+        parts = []
+
+        # Thinking lane
+        if self.state == self.THINKING and self.thinking_start:
+            elapsed = time.time() - self.thinking_start
+            parts.append(f"\U0001f9e0 Thinking... ({elapsed:.0f}s)")
+        elif self.thinking_elapsed is not None:
+            parts.append(f"\U0001f9e0 Thought for {self.thinking_elapsed:.1f}s")
+
+        # Tool lanes
+        for tool in self.tool_events:
+            parts.append(self._format_tool_lane(tool))
+
+        # Separator
+        if parts and self.text_buffer.strip():
+            parts.append("\u2500" * 30)
+
+        # Response text
+        text = self.text_buffer.strip()
+        if text:
+            if len(text) > MAX_DISPLAY_LEN:
+                text = "...\n" + text[-MAX_DISPLAY_LEN:]
+            if self.state == self.STREAMING:
+                text += " \u2588"
+            parts.append(text)
+
+        # Cost footer
+        if self.state == self.DONE and self.cost_usd is not None:
+            parts.append(f"\n\U0001f4b0 ${self.cost_usd:.4f}")
+
+        if not parts:
+            return "\U0001f9e0 Thinking..."
+
+        return "\n\n".join(parts)
+
+    def should_edit(self) -> bool:
+        """Check if we should send an edit (throttle)."""
+        now = time.time()
+        if now - self.last_edit_time < EDIT_INTERVAL:
+            return False
+        current_text = self.build_display_text()
+        if current_text == self.last_edit_text:
+            return False
+        return True
+
+    def build_final_message(self) -> str:
+        """Build the final HTML-formatted message for a completed response."""
+        parts = []
+
+        # Thinking
+        if self.thinking_elapsed is not None:
+            parts.append(f"\U0001f9e0 <i>Thought for {self.thinking_elapsed:.1f}s</i>")
+
+        # Tools
+        for tool in self.tool_events:
+            name = tool["name"]
+            summary = self._tool_input_summary(name, tool.get("input_json", {}))
+            duration = tool.get("duration", 0)
+            output_lines = tool.get("output_lines", 0)
+            is_error = tool.get("is_error", False)
+
+            if is_error:
+                icon = "\u274c"
+                status_text = "Error"
+            else:
+                icon = "\u2705"
+                status_text = f"Done ({duration:.1f}s)"
+                if output_lines:
+                    status_text += f" \u00b7 {output_lines} lines"
+
+            tool_line = f"{icon} <b>{html.escape(name)}</b>"
+            if summary:
+                tool_line += f"\n   <code>{html.escape(summary)}</code>"
+            tool_line += f"\n   {status_text}"
+            parts.append(tool_line)
+
+        # Separator
+        if parts and self.text_buffer.strip():
+            parts.append("\u2500" * 30)
+
+        # Main text with markdown conversion
+        text = self.text_buffer.strip()
+        if text:
+            parts.append(convert_markdown_to_html(text))
+        else:
+            parts.append("<i>(no response)</i>")
+
+        # Cost
+        if self.cost_usd is not None:
+            parts.append(f"\n\U0001f4b0 ${self.cost_usd:.4f}")
+
+        return "\n\n".join(parts)
