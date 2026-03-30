@@ -10,7 +10,7 @@ from telegram.ext import ContextTypes
 
 from .auth import authorized
 from .config import (
-    MAX_DOWNLOAD_SIZE, SHELL_TIMEOUT, user_locks,
+    MAX_DOWNLOAD_SIZE, user_locks,
     active_processes, active_sessions, cancel_flags, log,
 )
 from .session import get_session, get_session_data, reset_session
@@ -85,7 +85,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             result = subprocess.run(
                 cmd, shell=True, capture_output=True, text=True,
-                timeout=SHELL_TIMEOUT, cwd="/root"
+                cwd="/root"
             )
             output = (result.stdout + result.stderr).strip() or "\u2705 (no output)"
             await send_long_message(
@@ -94,8 +94,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode="HTML",
                 reply_to_message_id=update.message.message_id,
             )
-        except subprocess.TimeoutExpired:
-            await msg.reply_text(f"\u23f0 Command timed out ({SHELL_TIMEOUT}s)")
         except Exception as e:
             await msg.reply_text(f"\u274c {html.escape(str(e))}")
         return
@@ -207,7 +205,7 @@ async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         result = subprocess.run(
             [CLAUDE_CMD, "export", "--session-id", session_id],
-            capture_output=True, text=True, timeout=30, cwd="/root"
+            capture_output=True, text=True, cwd="/root"
         )
         output = result.stdout.strip()
         if not output:
