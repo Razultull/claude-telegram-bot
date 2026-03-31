@@ -28,8 +28,8 @@ CLAUDE_CMD = os.environ.get("CLAUDE_CMD", "claude")
 
 # --- Timing ---
 
-EDIT_INTERVAL = float(os.environ.get("EDIT_INTERVAL", "0.15"))
-DRAFT_INTERVAL = float(os.environ.get("DRAFT_INTERVAL", "0.1"))
+EDIT_INTERVAL = float(os.environ.get("EDIT_INTERVAL", "0.4"))
+DRAFT_INTERVAL = float(os.environ.get("DRAFT_INTERVAL", "0.3"))
 THINKING_UPDATE_INTERVAL = 2
 HEARTBEAT_INTERVAL = 12
 OVERALL_TIMEOUT = os.environ.get("OVERALL_TIMEOUT") or None

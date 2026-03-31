@@ -48,8 +48,11 @@ async def safe_edit(bot, chat_id, message_id, text, parse_mode=None, reply_marku
             await asyncio.sleep(e.retry_after)
             continue
         except (TimedOut, NetworkError) as e:
-            log.warning("Network issue on edit: %s", e)
-            return False
+            delay = 1.5 * (attempt + 1)
+            log.warning("Network issue on edit (attempt %d/%d, retry in %.1fs): %s",
+                        attempt + 1, MAX_RETRY_ATTEMPTS, delay, e)
+            await asyncio.sleep(delay)
+            continue
         except Exception as e:
             log.warning("Unexpected edit error: %s", e)
             return False

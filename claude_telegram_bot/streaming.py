@@ -35,9 +35,10 @@ from .telegram_helpers import (
 # ---------------------------------------------------------------------------
 
 async def _flush_status(bot, state):
-    """Edit the status message with current thinking + tool state."""
+    """Edit the status message with current thinking + tool state (HTML)."""
     display = state.build_status_text()
-    await safe_edit(bot, state.chat_id, state.message_id, display, reply_markup=STOP_BUTTON)
+    await safe_edit(bot, state.chat_id, state.message_id, display,
+                    parse_mode="HTML", reply_markup=STOP_BUTTON)
     state.last_edit_time = time.time()
     state.last_edit_text = display
 
@@ -53,19 +54,20 @@ async def _flush_response_draft(bot, state):
 
 
 async def _flush_response_edit(bot, state):
-    """Fallback: edit the response message (if drafts unavailable)."""
+    """Fallback: edit the response message (if drafts unavailable). HTML."""
     text = state.build_response_text()
     if not text or not state.response_message_id:
         return
     await safe_edit(bot, state.chat_id, state.response_message_id, text,
-                    reply_markup=STOP_BUTTON)
+                    parse_mode="HTML", reply_markup=STOP_BUTTON)
     state.last_edit_time = time.time()
 
 
 async def _flush_display(bot, state):
-    """Legacy single-message flush (used when no tools are involved)."""
+    """Single-message flush (used when no tools are involved). HTML."""
     display = state.build_display_text()
-    await safe_edit(bot, state.chat_id, state.message_id, display, reply_markup=STOP_BUTTON)
+    await safe_edit(bot, state.chat_id, state.message_id, display,
+                    parse_mode="HTML", reply_markup=STOP_BUTTON)
     state.last_edit_time = time.time()
     state.last_edit_text = display
 
@@ -80,7 +82,8 @@ async def _show_stopped(bot, state):
     # If there's a response message, remove its stop button
     if state.response_message_id:
         await safe_edit(bot, state.chat_id, state.response_message_id,
-                        state.build_response_text().replace(" \u2588", "").replace(" ...", ""))
+                        state.build_response_text().replace(" \u2588", "").replace(" ...", ""),
+                        parse_mode="HTML")
 
 
 # ---------------------------------------------------------------------------
@@ -315,7 +318,7 @@ async def _consumer(bot, task: BackgroundTask, session_id: str, user_message_id:
                                     try:
                                         resp_msg = await _safe_send(
                                             bot, state.chat_id, resp_text,
-                                            parse_mode=None,
+                                            parse_mode="HTML",
                                             reply_to_message_id=user_message_id,
                                         )
                                         state.response_message_id = resp_msg.message_id

@@ -56,14 +56,21 @@ class StreamingClaudeSession:
 
         try:
             while True:
-                try:
-                    raw_line = await asyncio.wait_for(
-                        self.process.stdout.readline(),
-                        timeout=HEARTBEAT_INTERVAL,
+                # Create readline task once and reuse across heartbeat cycles.
+                # Using asyncio.wait instead of asyncio.wait_for avoids cancelling
+                # the readline coroutine on timeout, which can corrupt the
+                # StreamReader's internal buffer state after repeated cancellations.
+                readline_task = asyncio.ensure_future(self.process.stdout.readline())
+
+                while True:
+                    done, _ = await asyncio.wait(
+                        {readline_task}, timeout=HEARTBEAT_INTERVAL
                     )
-                except asyncio.TimeoutError:
+                    if done:
+                        break
                     yield {"type": "_heartbeat"}
-                    continue
+
+                raw_line = readline_task.result()
 
                 if not raw_line:
                     break

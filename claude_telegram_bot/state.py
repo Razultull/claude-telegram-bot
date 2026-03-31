@@ -89,7 +89,7 @@ class MessageState:
             return ""
 
     def _format_tool_lane(self, tool: dict) -> str:
-        """Format a single tool event for display."""
+        """Format a single tool event for display as HTML."""
         name = tool["name"]
         status = tool.get("status", "running")
         input_json = tool.get("input_json", {})
@@ -97,40 +97,41 @@ class MessageState:
 
         if status == "running":
             icon = "\u23f3"
-            lines = [f"{icon} {name}"]
+            lines = [f"{icon} <b>{html.escape(name)}</b>"]
             if summary:
-                lines.append(f"   {summary}")
-            lines.append("   Running...")
+                lines.append(f"   <code>{html.escape(summary)}</code>")
+            elapsed = time.time() - tool.get("start_time", time.time())
+            lines.append(f"   <i>Running... ({elapsed:.0f}s)</i>")
         elif status == "done":
             icon = "\u2705"
             duration = tool.get("duration", 0)
             output_lines = tool.get("output_lines", 0)
-            lines = [f"{icon} {name}"]
+            lines = [f"{icon} <b>{html.escape(name)}</b>"]
             if summary:
-                lines.append(f"   {summary}")
+                lines.append(f"   <code>{html.escape(summary)}</code>")
             detail = f"   Done ({duration:.1f}s)"
             if output_lines:
                 detail += f" \u00b7 {output_lines} lines"
             lines.append(detail)
         elif status == "error":
             icon = "\u274c"
-            lines = [f"{icon} {name}"]
+            lines = [f"{icon} <b>{html.escape(name)}</b>"]
             if summary:
-                lines.append(f"   {summary}")
+                lines.append(f"   <code>{html.escape(summary)}</code>")
             lines.append("   Error")
         else:
-            lines = [f"  {name}"]
+            lines = [f"  <b>{html.escape(name)}</b>"]
 
         return "\n".join(lines)
 
     def build_status_text(self) -> str:
-        """Shows ONLY thinking + tool lanes (for the status message)."""
+        """Shows ONLY thinking + tool lanes (for the status message). Returns HTML."""
         parts = []
         if self.state == self.THINKING and self.thinking_start:
             elapsed = time.time() - self.thinking_start
-            parts.append(f"\U0001f9e0 Thinking... ({elapsed:.0f}s)")
+            parts.append(f"\U0001f9e0 <i>Thinking... ({elapsed:.0f}s)</i>")
         elif self.thinking_elapsed is not None:
-            parts.append(f"\U0001f9e0 Thought for {self.thinking_elapsed:.1f}s")
+            parts.append(f"\U0001f9e0 <i>Thought for {self.thinking_elapsed:.1f}s</i>")
         for tool in self.tool_events:
             parts.append(self._format_tool_lane(tool))
         # Tool progress counter
@@ -144,16 +145,17 @@ class MessageState:
                 total_dur = sum(t.get("duration", 0) for t in self.tool_events)
                 parts.append(f"\u2699 {done_count} tools ({total_dur:.1f}s)")
         if not parts:
-            return "\U0001f9e0 Thinking..."
+            return "\U0001f9e0 <i>Thinking...</i>"
         return "\n\n".join(parts)
 
     def build_response_text(self) -> str:
-        """Shows ONLY response text with cursor."""
+        """Shows ONLY response text with cursor. Returns HTML."""
         text = self.text_buffer.strip()
         if not text:
             return ""
         if len(text) > MAX_DISPLAY_LEN:
             text = "...\n" + text[-MAX_DISPLAY_LEN:]
+        text = convert_markdown_to_html(text)
         if self.state == self.STREAMING:
             cursor = "\u2588" if self.cursor_tick % 2 == 0 else " "
             self.cursor_tick += 1
@@ -202,15 +204,15 @@ class MessageState:
         return "\n\n".join(parts)
 
     def build_display_text(self) -> str:
-        """Compose the visual message from current state."""
+        """Compose the visual message from current state. Returns HTML."""
         parts = []
 
         # Thinking lane
         if self.state == self.THINKING and self.thinking_start:
             elapsed = time.time() - self.thinking_start
-            parts.append(f"\U0001f9e0 Thinking... ({elapsed:.0f}s)")
+            parts.append(f"\U0001f9e0 <i>Thinking... ({elapsed:.0f}s)</i>")
         elif self.thinking_elapsed is not None:
-            parts.append(f"\U0001f9e0 Thought for {self.thinking_elapsed:.1f}s")
+            parts.append(f"\U0001f9e0 <i>Thought for {self.thinking_elapsed:.1f}s</i>")
 
         # Tool lanes
         for tool in self.tool_events:
@@ -225,6 +227,7 @@ class MessageState:
         if text:
             if len(text) > MAX_DISPLAY_LEN:
                 text = "...\n" + text[-MAX_DISPLAY_LEN:]
+            text = convert_markdown_to_html(text)
             if self.state == self.STREAMING:
                 text += " \u2588"
             parts.append(text)
@@ -234,7 +237,7 @@ class MessageState:
             parts.append(f"\n\U0001f4b0 ${self.cost_usd:.4f}")
 
         if not parts:
-            return "\U0001f9e0 Thinking..."
+            return "\U0001f9e0 <i>Thinking...</i>"
 
         return "\n\n".join(parts)
 
