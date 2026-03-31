@@ -11,13 +11,15 @@ from .config import CLAUDE_CMD, HEARTBEAT_INTERVAL, log
 class StreamingClaudeSession:
     """Async generator over Claude CLI stream-json events."""
 
-    def __init__(self, prompt: str, session_id: str, initialized: bool = False, cwd: str = "/root"):
+    def __init__(self, prompt: str, session_id: str, initialized: bool = False, cwd: str = "/root", model: str = ""):
         self.prompt = prompt
         self.session_id = session_id
         self.initialized = initialized
         self.cwd = cwd
+        self.model = model
         self.process = None
         self._stderr_task = None
+        self._completed = False  # True after natural subprocess completion
 
     async def _drain_stderr(self):
         """Read stderr to prevent buffer deadlock."""
@@ -36,6 +38,8 @@ class StreamingClaudeSession:
             "--include-partial-messages",
             "--allowedTools", "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,NotebookEdit",
         ]
+        if self.model:
+            cmd.extend(["--model", self.model])
         if self.initialized:
             cmd.extend(["--resume", self.session_id])
 
@@ -45,6 +49,7 @@ class StreamingClaudeSession:
             stderr=asyncio.subprocess.PIPE,
             cwd=self.cwd,
             start_new_session=True,
+            limit=10 * 1024 * 1024,  # 10MB line buffer (Claude can emit large NDJSON lines)
         )
 
         self._stderr_task = asyncio.create_task(self._drain_stderr())
@@ -75,12 +80,14 @@ class StreamingClaudeSession:
                 yield data
 
             await self.process.wait()
+            self._completed = True
 
             if self.process.returncode and self.process.returncode != 0:
                 yield {"type": "_error", "message": f"Claude exited with code {self.process.returncode}"}
 
         finally:
-            await self.kill()
+            if not self._completed:
+                await self.kill()
 
     async def kill(self):
         """Kill the subprocess and all children via process group."""

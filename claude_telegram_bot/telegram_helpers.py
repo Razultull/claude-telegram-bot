@@ -57,19 +57,39 @@ async def safe_edit(bot, chat_id, message_id, text, parse_mode=None, reply_marku
     return False
 
 
-async def _safe_send(bot, chat_id, text, parse_mode="HTML", reply_to_message_id=None):
+async def safe_draft(bot, chat_id, text, reply_to_message_id=None):
+    """Send a message draft for native streaming animation."""
+    if not text or not text.strip():
+        text = "..."
+    if len(text) > TELEGRAM_MSG_LIMIT:
+        text = text[:TELEGRAM_MSG_LIMIT - 3] + "..."
+    try:
+        await bot.send_message_draft(
+            chat_id=chat_id,
+            text=text,
+            reply_to_message_id=reply_to_message_id,
+        )
+        return True
+    except Exception as e:
+        log.warning("send_message_draft failed: %s", e)
+        return False
+
+
+async def _safe_send(bot, chat_id, text, parse_mode="HTML", reply_to_message_id=None, reply_markup=None):
     """Send a single message with HTML fallback."""
     try:
         return await bot.send_message(
             chat_id=chat_id, text=text,
             parse_mode=parse_mode,
             reply_to_message_id=reply_to_message_id,
+            reply_markup=reply_markup,
         )
     except BadRequest as e:
         if "can't parse entities" in str(e).lower() and parse_mode:
             return await bot.send_message(
                 chat_id=chat_id, text=text,
                 reply_to_message_id=reply_to_message_id,
+                reply_markup=reply_markup,
             )
         raise
 
@@ -88,21 +108,23 @@ async def send_long_message(bot, chat_id, text, parse_mode="HTML", reply_to_mess
     return msgs[-1] if msgs else None
 
 
-async def send_final_response(bot, chat_id, message_id, formatted_text, raw_text):
+async def send_final_response(bot, chat_id, message_id, formatted_text, raw_text, reply_markup=None):
     """Send the final response, handling long outputs with file attachment."""
     text_len = len(formatted_text)
 
     if text_len <= TELEGRAM_MSG_SAFE:
-        success = await safe_edit(bot, chat_id, message_id, formatted_text, parse_mode="HTML")
+        success = await safe_edit(bot, chat_id, message_id, formatted_text, parse_mode="HTML", reply_markup=reply_markup)
         if not success:
-            await safe_edit(bot, chat_id, message_id, raw_text)
+            await safe_edit(bot, chat_id, message_id, raw_text, reply_markup=reply_markup)
         return
 
     if text_len <= 16000:
         chunks = split_message_smart(formatted_text)
         await safe_edit(bot, chat_id, message_id, chunks[0], parse_mode="HTML")
-        for chunk in chunks[1:]:
-            await _safe_send(bot, chat_id, chunk, parse_mode="HTML")
+        for i, chunk in enumerate(chunks[1:]):
+            is_last = (i == len(chunks) - 2)
+            await _safe_send(bot, chat_id, chunk, parse_mode="HTML",
+                             reply_markup=reply_markup if is_last else None)
         return
 
     # Very long: edit original with summary, attach full text as file
@@ -116,3 +138,22 @@ async def send_final_response(bot, chat_id, message_id, formatted_text, raw_text
         await bot.send_document(chat_id=chat_id, document=bio)
     except Exception as e:
         log.warning("Failed to send document: %s", e)
+
+
+async def collapse_status_message(bot, chat_id, message_id, collapsed_text):
+    """Collapse the status message to a compact summary, removing buttons."""
+    return await safe_edit(bot, chat_id, message_id, collapsed_text, parse_mode="HTML", reply_markup=None)
+
+
+async def remove_reply_markup(bot, chat_id, message_id):
+    """Remove inline keyboard from a message."""
+    try:
+        await bot.edit_message_reply_markup(
+            chat_id=chat_id,
+            message_id=message_id,
+            reply_markup=None,
+        )
+        return True
+    except Exception as e:
+        log.debug("Failed to remove reply markup: %s", e)
+        return False

@@ -34,6 +34,20 @@ async def download_telegram_file(file_obj, original_name=None, extension=None) -
     return path
 
 
+async def download_voice_file(voice_or_audio) -> str:
+    """Download a voice/audio message and return the file path."""
+    return await download_telegram_file(voice_or_audio, extension=".ogg")
+
+
+def build_voice_prompt(file_path: str, caption: str = "") -> str:
+    """Build a prompt for a voice message."""
+    prompt = f"The user sent a voice message. The audio file has been saved to: {file_path}\n"
+    prompt += "Please listen to/process this audio and respond to the user's request."
+    if caption:
+        prompt += f"\n\nThe user also included this text: {caption}"
+    return prompt
+
+
 def build_media_prompt(text: str, file_paths: list[tuple[str, str]]) -> str:
     """Build a prompt that tells Claude about downloaded files."""
     parts = []

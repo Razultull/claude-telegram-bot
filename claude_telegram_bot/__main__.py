@@ -9,7 +9,7 @@ from telegram.ext import ApplicationBuilder, MessageHandler, CommandHandler, Cal
 from .config import BOT_TOKEN, ALLOWED_USER_ID, DOWNLOAD_DIR, log
 from .handlers import (
     handle_message, cmd_start, cmd_help, cmd_status,
-    cmd_export, cmd_new, cmd_cancel, handle_callback,
+    cmd_export, cmd_new, cmd_cancel, cmd_model, handle_callback,
 )
 from .cleanup import cleanup_old_sessions
 
@@ -42,11 +42,12 @@ def main():
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("export", cmd_export))
+    app.add_handler(CommandHandler("model", cmd_model))
 
     # Callbacks & messages
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(
-        (filters.TEXT | filters.PHOTO | filters.Document.ALL) & ~filters.COMMAND,
+        (filters.TEXT | filters.PHOTO | filters.Document.ALL | filters.VOICE | filters.AUDIO) & ~filters.COMMAND,
         handle_message,
     ))
 

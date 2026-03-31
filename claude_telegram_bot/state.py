@@ -4,7 +4,7 @@ import html
 import json
 import time
 
-from .config import EDIT_INTERVAL, MAX_DISPLAY_LEN, COMMAND_TRUNCATE_LEN
+from .config import EDIT_INTERVAL, MAX_DISPLAY_LEN, COMMAND_TRUNCATE_LEN, THINKING_CONTENT_MAX
 from .formatting import convert_markdown_to_html
 
 
@@ -36,6 +36,14 @@ class MessageState:
         # Result
         self.session_id = None
         self.cost_usd = None
+
+        # Extended tracking
+        self.thinking_text = ""
+        self.written_files: list[str] = []
+        self.turn_number: int = 0
+        self.response_message_id: int | None = None
+        self.cursor_tick: int = 0
+        self.original_prompt: str = ""
 
         # Edit throttle
         self.last_edit_time = 0
@@ -115,6 +123,84 @@ class MessageState:
 
         return "\n".join(lines)
 
+    def build_status_text(self) -> str:
+        """Shows ONLY thinking + tool lanes (for the status message)."""
+        parts = []
+        if self.state == self.THINKING and self.thinking_start:
+            elapsed = time.time() - self.thinking_start
+            parts.append(f"\U0001f9e0 Thinking... ({elapsed:.0f}s)")
+        elif self.thinking_elapsed is not None:
+            parts.append(f"\U0001f9e0 Thought for {self.thinking_elapsed:.1f}s")
+        for tool in self.tool_events:
+            parts.append(self._format_tool_lane(tool))
+        # Tool progress counter
+        done_count = sum(1 for t in self.tool_events if t.get("status") in ("done", "error"))
+        total = len(self.tool_events)
+        if total > 0:
+            running = total - done_count
+            if running > 0:
+                parts.append(f"\u2699 {done_count}/{total} tools completed")
+            elif done_count > 1:
+                total_dur = sum(t.get("duration", 0) for t in self.tool_events)
+                parts.append(f"\u2699 {done_count} tools ({total_dur:.1f}s)")
+        if not parts:
+            return "\U0001f9e0 Thinking..."
+        return "\n\n".join(parts)
+
+    def build_response_text(self) -> str:
+        """Shows ONLY response text with cursor."""
+        text = self.text_buffer.strip()
+        if not text:
+            return ""
+        if len(text) > MAX_DISPLAY_LEN:
+            text = "...\n" + text[-MAX_DISPLAY_LEN:]
+        if self.state == self.STREAMING:
+            cursor = "\u2588" if self.cursor_tick % 2 == 0 else " "
+            self.cursor_tick += 1
+            text += f" {cursor}"
+        elif self.state == self.TOOL_USE:
+            text += " ..."
+        return text
+
+    def build_collapsed_status(self) -> str:
+        """Compact one-liner for completed status."""
+        parts = []
+        if self.thinking_elapsed is not None:
+            parts.append(f"\U0001f9e0 {self.thinking_elapsed:.1f}s")
+        if self.tool_events:
+            from collections import Counter
+            counts = Counter(t["name"] for t in self.tool_events)
+            tool_str = ", ".join(f"{name} \u00d7{count}" if count > 1 else name for name, count in counts.items())
+            parts.append(f"\u2705 {tool_str}")
+        if self.cost_usd is not None:
+            parts.append(f"\U0001f4b0 ${self.cost_usd:.4f}")
+        summary = "<i>" + " | ".join(parts) + "</i>" if parts else ""
+        if self.thinking_text:
+            truncated = html.escape(self.thinking_text[:THINKING_CONTENT_MAX])
+            if len(self.thinking_text) > THINKING_CONTENT_MAX:
+                truncated += "..."
+            summary += f"\n<tg-spoiler>{truncated}</tg-spoiler>"
+        return summary
+
+    def build_final_response_only(self) -> str:
+        """Build final HTML for just the response text (no tools/thinking). Used in two-message mode."""
+        parts = []
+        text = self.text_buffer.strip()
+        if text:
+            parts.append(convert_markdown_to_html(text))
+        else:
+            parts.append("<i>(no response)</i>")
+
+        footer_parts = []
+        if self.turn_number > 0:
+            footer_parts.append(f"Turn {self.turn_number}")
+        if self.cost_usd is not None:
+            footer_parts.append(f"\U0001f4b0 ${self.cost_usd:.4f}")
+        if footer_parts:
+            parts.append("\n" + " | ".join(footer_parts))
+
+        return "\n\n".join(parts)
+
     def build_display_text(self) -> str:
         """Compose the visual message from current state."""
         parts = []
@@ -170,6 +256,12 @@ class MessageState:
         if self.thinking_elapsed is not None:
             parts.append(f"\U0001f9e0 <i>Thought for {self.thinking_elapsed:.1f}s</i>")
 
+        if self.thinking_text:
+            truncated = html.escape(self.thinking_text[:THINKING_CONTENT_MAX])
+            if len(self.thinking_text) > THINKING_CONTENT_MAX:
+                truncated += "..."
+            parts.append(f"<tg-spoiler>{truncated}</tg-spoiler>")
+
         # Tools
         for tool in self.tool_events:
             name = tool["name"]
@@ -205,7 +297,12 @@ class MessageState:
             parts.append("<i>(no response)</i>")
 
         # Cost
+        footer_parts = []
+        if self.turn_number > 0:
+            footer_parts.append(f"Turn {self.turn_number}")
         if self.cost_usd is not None:
-            parts.append(f"\n\U0001f4b0 ${self.cost_usd:.4f}")
+            footer_parts.append(f"\U0001f4b0 ${self.cost_usd:.4f}")
+        if footer_parts:
+            parts.append("\n" + " | ".join(footer_parts))
 
         return "\n\n".join(parts)

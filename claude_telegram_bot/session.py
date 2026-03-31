@@ -35,6 +35,7 @@ def _default_session() -> dict:
         "created_at": time.time(),
         "total_cost_usd": 0.0,
         "request_count": 0,
+        "model": "",
     }
 
 
@@ -83,3 +84,19 @@ def reset_session(user_id: int) -> str:
     sessions[str(user_id)] = _default_session()
     save_sessions(sessions)
     return sessions[str(user_id)]["id"]
+
+
+def set_session_model(user_id: int, model: str):
+    """Set the model for a user's session."""
+    data = load_sessions()
+    key = str(user_id)
+    if key in data:
+        data[key]["model"] = model
+        save_sessions(data)
+
+
+def get_session_model(user_id: int) -> str:
+    """Get the model for a user's session."""
+    data = load_sessions()
+    key = str(user_id)
+    return data.get(key, {}).get("model", "")

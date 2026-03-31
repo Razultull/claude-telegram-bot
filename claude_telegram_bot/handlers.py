@@ -1,22 +1,27 @@
 """Telegram command and message handlers."""
 
+import asyncio
 import html
 import io
 import subprocess
 import time
 
-from telegram import Update
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 
 from .auth import authorized
 from .config import (
     MAX_DOWNLOAD_SIZE, user_locks,
     active_processes, active_sessions, cancel_flags, log,
+    AVAILABLE_MODELS, DEFAULT_MODEL, CLAUDE_CMD,
 )
-from .session import get_session, get_session_data, reset_session
+from .session import get_session, get_session_data, reset_session, set_session_model, get_session_model
 from .media import download_telegram_file, build_media_prompt
-from .telegram_helpers import send_long_message
-from .streaming import process_streaming_response
+from .telegram_helpers import send_long_message, remove_reply_markup
+from .config import background_tasks
+from .streaming import launch_streaming_task, check_undelivered_results
+
+last_response_messages: dict[int, tuple[int, int]] = {}
 
 
 @authorized
@@ -24,6 +29,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle incoming text messages and media."""
     if not update.message:
         return
+
+    user_id_cleanup = update.effective_user.id
+    prev = last_response_messages.pop(user_id_cleanup, None)
+    if prev:
+        await remove_reply_markup(context.bot, prev[0], prev[1])
 
     msg = update.message
     text = (msg.text or msg.caption or "").strip()
@@ -68,6 +78,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(f"\u26a0\ufe0f Failed to download attached file: {html.escape(str(e))}")
         file_paths = []
 
+    try:
+        if msg.voice or msg.audio:
+            voice = msg.voice or msg.audio
+            from .media import download_voice_file
+            path = await download_voice_file(voice)
+            file_paths.append((path, "voice message"))
+    except Exception as e:
+        log.error("Failed to download voice: %s", e, exc_info=True)
+
     # --- Determine prompt ---
     if file_paths:
         prompt = build_media_prompt(text, file_paths)
@@ -98,10 +117,26 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text(f"\u274c {html.escape(str(e))}")
         return
 
-    # Per-user lock to prevent interleaved responses
-    async with user_locks[update.effective_user.id]:
-        session_id, initialized = get_session(update.effective_user.id)
-        await process_streaming_response(context.bot, update, prompt, session_id, initialized)
+    user_id = update.effective_user.id
+
+    # Deliver any previously completed but undelivered results first
+    await check_undelivered_results(context.bot, user_id)
+
+    # Per-user lock to prevent interleaved launches
+    async with user_locks[user_id]:
+        # Wait for any existing background task to finish before starting a new one
+        existing = background_tasks.get(user_id)
+        if existing and existing.consumer_task and not existing.consumer_task.done():
+            try:
+                await asyncio.wait_for(existing.consumer_task, timeout=5)
+            except (asyncio.TimeoutError, Exception):
+                pass  # Proceed anyway — old task will clean up on its own
+
+        session_id, initialized = get_session(user_id)
+        task = await launch_streaming_task(context.bot, update, prompt, session_id, initialized)
+        # Store reference for button removal on next message
+        # The response_message_id will be set asynchronously by the consumer
+        last_response_messages[user_id] = (update.effective_chat.id, task.status_message_id)
 
 
 @authorized
@@ -228,28 +263,61 @@ async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 @authorized
-async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    new_id = reset_session(update.effective_user.id)
+async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    current_model = get_session_model(update.effective_user.id) or DEFAULT_MODEL
+    current_name = "Unknown"
+    for name, model_id in AVAILABLE_MODELS.items():
+        if model_id == current_model:
+            current_name = name
+            break
+    buttons = []
+    row = []
+    for name, model_id in AVAILABLE_MODELS.items():
+        marker = "\u2022 " if model_id == current_model else ""
+        row.append(InlineKeyboardButton(f"{marker}{name}", callback_data=f"model:{model_id}"))
+        if len(row) == 3:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+    markup = InlineKeyboardMarkup(buttons)
     await update.message.reply_text(
-        f"\U0001f504 New session started.\nSession: <code>{new_id[:8]}...</code>",
-        parse_mode="HTML"
+        f"<b>Model Selection</b>\n\nCurrent: <code>{current_name}</code>",
+        parse_mode="HTML", reply_markup=markup,
     )
+
+
+@authorized
+async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    data = get_session_data(update.effective_user.id)
+    old_cost = data.get("total_cost_usd", 0.0)
+    old_requests = data.get("request_count", 0)
+    new_id = reset_session(update.effective_user.id)
+    summary = f"\U0001f504 New session started.\nSession: <code>{new_id[:8]}...</code>"
+    if old_requests > 0:
+        summary += f"\n\n<i>Previous: {old_requests} turns, ${old_cost:.4f}</i>"
+    await update.message.reply_text(summary, parse_mode="HTML")
 
 
 @authorized
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     cancel_flags[user_id] = True
+    # Kill the Claude subprocess
     sess = active_sessions.get(user_id)
     if sess:
         await sess.kill()
+    # Cancel the producer task (consumer will drain remaining events)
+    bg = background_tasks.get(user_id)
+    if bg and bg.producer_task and not bg.producer_task.done():
+        bg.producer_task.cancel()
+    if sess or bg:
         await update.message.reply_text("\u26d4 Request cancelled.")
     else:
         await update.message.reply_text("No active request to cancel.")
 
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle inline keyboard button presses."""
     query = update.callback_query
     if not query or not query.from_user:
         return
@@ -258,12 +326,98 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("Not authorized")
         return
 
-    if query.data == "stop":
-        user_id = query.from_user.id
+    data = query.data
+    user_id = query.from_user.id
+
+    if data == "stop":
         cancel_flags[user_id] = True
         sess = active_sessions.get(user_id)
         if sess:
             await sess.kill()
+        bg = background_tasks.get(user_id)
+        if bg and bg.producer_task and not bg.producer_task.done():
+            bg.producer_task.cancel()
         await query.answer("\u23f9 Stopping...")
+
+    elif data == "explain":
+        await query.answer("Explaining...")
+        await remove_reply_markup(context.bot, query.message.chat_id, query.message.message_id)
+        last_response_messages.pop(user_id, None)
+        await context.bot.send_message(
+            chat_id=query.message.chat_id,
+            text="<i>\u27a1 Asking Claude to explain further...</i>",
+            parse_mode="HTML",
+        )
+
+    elif data == "retry":
+        await query.answer("Retrying...")
+        await remove_reply_markup(context.bot, query.message.chat_id, query.message.message_id)
+        last_response_messages.pop(user_id, None)
+        await query.message.reply_text("<i>Please resend your message to retry.</i>", parse_mode="HTML")
+
+    elif data == "new_session":
+        new_id = reset_session(user_id)
+        await remove_reply_markup(context.bot, query.message.chat_id, query.message.message_id)
+        last_response_messages.pop(user_id, None)
+        await query.answer(f"New session: {new_id[:8]}...")
+        await query.message.reply_text(
+            f"\U0001f504 New session started.\nSession: <code>{new_id[:8]}...</code>",
+            parse_mode="HTML",
+        )
+
+    elif data == "export":
+        await query.answer("Exporting...")
+        session_data = get_session_data(user_id)
+        session_id = session_data.get("id", "")
+        if not session_data.get("initialized"):
+            await query.message.reply_text("No conversation to export yet.")
+            return
+        import subprocess
+        try:
+            result = subprocess.run(
+                [CLAUDE_CMD, "export", "--session-id", session_id],
+                capture_output=True, text=True, cwd="/root"
+            )
+            output = result.stdout.strip()
+            if output:
+                bio = io.BytesIO(output.encode("utf-8"))
+                bio.name = f"session_{session_id[:8]}.json"
+                await context.bot.send_document(
+                    chat_id=query.message.chat_id, document=bio,
+                    caption=f"\U0001f4e4 Session <code>{session_id[:8]}...</code>",
+                    parse_mode="HTML",
+                )
+            else:
+                await query.message.reply_text("Export returned empty.")
+        except Exception as e:
+            await query.message.reply_text(f"\u274c Export failed: {html.escape(str(e))}")
+
+    elif data.startswith("model:"):
+        model_id = data[6:]
+        set_session_model(user_id, model_id)
+        model_name = model_id
+        for name, mid in AVAILABLE_MODELS.items():
+            if mid == model_id:
+                model_name = name
+                break
+        await query.answer(f"Switched to {model_name}")
+        await query.edit_message_text(
+            f"<b>Model Selection</b>\n\nCurrent: <code>{model_name}</code> \u2705",
+            parse_mode="HTML",
+        )
+
+    elif data.startswith("download:"):
+        file_path = data[9:]
+        import os
+        if os.path.isfile(file_path):
+            await query.answer("Sending file...")
+            with open(file_path, "rb") as f:
+                await context.bot.send_document(
+                    chat_id=query.message.chat_id, document=f,
+                    filename=os.path.basename(file_path),
+                )
+        else:
+            await query.answer("File not found", show_alert=True)
+
     else:
         await query.answer()

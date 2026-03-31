@@ -3,6 +3,12 @@
 import html
 import re
 
+KNOWN_LANGUAGES = {
+    "python", "javascript", "typescript", "bash", "shell", "go", "rust",
+    "java", "c", "cpp", "ruby", "sql", "html", "css", "json", "yaml",
+    "toml", "dockerfile", "makefile",
+}
+
 
 def convert_markdown_to_html(text: str) -> str:
     """Convert markdown to Telegram-compatible HTML.
@@ -24,7 +30,8 @@ def convert_markdown_to_html(text: str) -> str:
         lang = m.group(1) or ""
         code = html.escape(m.group(2))
         if lang:
-            return _placeholder(f'<pre><code class="language-{html.escape(lang)}">{code}</code></pre>')
+            label = f"<b>{lang}</b>\n" if lang.lower() in KNOWN_LANGUAGES else ""
+            return _placeholder(f'{label}<pre><code class="language-{html.escape(lang)}">{code}</code></pre>')
         return _placeholder(f"<pre>{code}</pre>")
 
     text = re.sub(r"```(\w*)\n(.*?)```", replace_fenced, text, flags=re.DOTALL)
